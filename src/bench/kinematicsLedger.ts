@@ -7,10 +7,18 @@ import {
 export type FrameDisposition = "PRIMARY_ACCEPTED" | "EXACT_BYTE_REPLAY" | "CROSS_REVISION_EQUIVALENT" | "SEQUENCE_PAYLOAD_CONFLICT";
 export type PassAnomalyCode = "UNCALIBRATED_SWEEP" | "TRIM_ON_SEALED_PASS" | "DUPLICATE_DISTINCT_SEAL" | "RETROGRADE_STRIDE_INDEX" | "SWEEP_AFTER_PASS_SEAL";
 
+export interface SplitFrameSegmentEvidence {
+  readonly cartridgeId: string;
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly rawSha256: string;
+}
+
 export interface FrameOccurrenceEvidence {
   readonly cartridgeId: string; readonly startOffset: number; readonly endOffset: number;
   readonly revision: ProtocolRevision; readonly rawSha256: string;
   readonly semanticDigest: string; readonly disposition: FrameDisposition;
+  readonly splitSegments?: readonly SplitFrameSegmentEvidence[];
 }
 
 export interface PassAnomalyRecord {
@@ -50,6 +58,21 @@ export interface IngestCartridgeSummary {
   readonly conflictCount: number; readonly corruptSpanCount: number;
 }
 
+/**
+ * 换卡接续约束：在待续帧补实之前，登记趟次本身不得放行，
+ * 堆存资格可能受待续帧扇区影响的其他趟次同样冻结。
+ */
+export type ContinuationConstraintStatus = "PENDING" | "ACCEPTED" | "SUSPECT";
+
+export interface ContinuationConstraint {
+  readonly registrationId: string;
+  readonly rigId: number;
+  readonly passId: number;
+  readonly affectedSectors: readonly number[];
+  status: ContinuationConstraintStatus;
+  readonly detail: string;
+}
+
 const recordKey = (rigId: number, passId: number, recordSeq: number): string => `${rigId}:${passId}:${recordSeq}`;
 const passKey = (rigId: number, passId: number): string => `${rigId}:${passId}`;
 const strideKey = (rigId: number, strideIndex: number): string => `${rigId}:${strideIndex}`;
@@ -62,6 +85,7 @@ export class BenchKinematicsLedger {
   private readonly strideSnapshots = new Map<string, StrideCoordinateSnapshot>();
   private readonly passes = new Map<string, PassLedgerState>();
   private readonly allCorruptSpans: Array<{ readonly cartridgeId: string; readonly span: CorruptSpan }> = [];
+  private readonly continuationConstraints = new Map<string, ContinuationConstraint>();
 
   private exactReplayTotal = 0;
   private crossRevisionEquivalentTotal = 0;
@@ -100,6 +124,88 @@ export class BenchKinematicsLedger {
   public getAllCorruptSpans(): ReadonlyArray<{ readonly cartridgeId: string; readonly span: CorruptSpan }> { return this.allCorruptSpans; }
   public getDeduplicationCounters(): { readonly exactReplayTotal: number; readonly crossRevisionEquivalentTotal: number; readonly conflictTotal: number } {
     return { exactReplayTotal: this.exactReplayTotal, crossRevisionEquivalentTotal: this.crossRevisionEquivalentTotal, conflictTotal: this.conflictTotal };
+  }
+
+  /**
+   * 登记或更新一条换卡接续约束。同一登记编号重复送达时保持幂等：
+   * 已被判定为可疑的接续不会被后续送达自动翻案。
+   */
+  public registerContinuationConstraint(constraint: ContinuationConstraint): void {
+    const key = constraint.registrationId;
+    const existing = this.continuationConstraints.get(key);
+    if (existing === undefined) {
+      this.continuationConstraints.set(key, { ...constraint, affectedSectors: [...constraint.affectedSectors] });
+      return;
+    }
+    if (existing.status === "SUSPECT") return;
+    if (existing.rigId !== constraint.rigId || existing.passId !== constraint.passId) {
+      throw new Error(`换卡登记 ${key} 的机组/趟次范围与既有约束不一致`);
+    }
+    existing.status = constraint.status;
+  }
+
+  public getContinuationConstraints(): readonly ContinuationConstraint[] {
+    return [...this.continuationConstraints.values()];
+  }
+
+  public getContinuationConstraint(registrationId: string): ContinuationConstraint | undefined {
+    return this.continuationConstraints.get(registrationId);
+  }
+
+  /**
+   * 入账一条由两张卡待续字节重构出的完整帧。证据同时保留虚拟相接流与两张原卡上的物理片段坐标。
+   * 返回与常规收录一致的处置分类，使重复送达仍只入账一次。
+   */
+  public ingestReconstructedFrame(
+    frame: DecodedTelemetryFrame,
+    frontCartridgeId: string,
+    splitSegments: readonly SplitFrameSegmentEvidence[],
+  ): FrameDisposition {
+    const key = recordKey(frame.rigId, frame.passId, frame.recordSeq);
+    const existing = this.primaryFrameByRecord.get(key);
+    let disposition: FrameDisposition = "PRIMARY_ACCEPTED";
+    if (existing === undefined) this.primaryFrameByRecord.set(key, frame);
+    else if (existing.rawSha256 === frame.rawSha256) disposition = "EXACT_BYTE_REPLAY";
+    else if (existing.semanticDigest === frame.semanticDigest) disposition = "CROSS_REVISION_EQUIVALENT";
+    else disposition = "SEQUENCE_PAYLOAD_CONFLICT";
+    this.occurrencesByRecord.set(key, [
+      ...(this.occurrencesByRecord.get(key) ?? []),
+      {
+        cartridgeId: frontCartridgeId, startOffset: frame.startOffset, endOffset: frame.endOffset,
+        revision: frame.revision, rawSha256: frame.rawSha256, semanticDigest: frame.semanticDigest,
+        disposition, splitSegments: splitSegments.map((seg) => ({ ...seg })),
+      },
+    ]);
+    if (disposition === "SEQUENCE_PAYLOAD_CONFLICT") {
+      this.conflictTotal += 1;
+      const pass = this.ensurePassState(frame.rigId, frame.passId);
+      pass.quarantinedConflict = true; pass.conflictSeqs.add(frame.recordSeq);
+    } else {
+      if (disposition === "EXACT_BYTE_REPLAY") this.exactReplayTotal += 1;
+      else if (disposition === "CROSS_REVISION_EQUIVALENT") this.crossRevisionEquivalentTotal += 1;
+      if (existing === undefined) this.applyAcceptedFrame(frontCartridgeId, frame);
+    }
+    return disposition;
+  }
+
+  /**
+   * 跨卡帧的标定帧可能晚于排料帧到达（后卡先到、前卡后补）。
+   * 在接续补齐后按序号重放该趟次全部已收录帧，重绑设备写入时有效的标定基准、
+   * 重算台阶步进归属与封签前订正，使跨卡趟次仍按原标定与封签前订正核算。
+   */
+  public rebindPassCalibration(rigId: number, passId: number): void {
+    const pass = this.passes.get(passKey(rigId, passId));
+    if (pass === undefined) return;
+    const orderedFrames = [...pass.acceptedSeqs.values()].sort((a, b) => a.recordSeq - b.recordSeq);
+    pass.sweeps.clear();
+    pass.trims.length = 0;
+    pass.anomalies.length = 0;
+    pass.sealFrame = undefined;
+    pass.strideIndex = this.ensureRigDefaultStride(rigId).strideIndex;
+    for (const frame of orderedFrames) {
+      const evidence = this.occurrencesByRecord.get(recordKey(rigId, passId, frame.recordSeq))?.[0];
+      this.applyAcceptedFrame(evidence?.cartridgeId ?? "rebind", frame);
+    }
   }
 
   private classifyAndRecordOccurrence(cartridgeId: string, frame: DecodedTelemetryFrame): FrameDisposition {

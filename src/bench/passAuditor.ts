@@ -1,12 +1,13 @@
 import { computeSectorMaskTriple, TOTAL_SECTORS } from "../types/contracts.js";
 import {
-  BenchKinematicsLedger, PassAnomalyRecord, PassLedgerState,
+  BenchKinematicsLedger, ContinuationConstraint, PassAnomalyRecord, PassLedgerState,
   StoredCorruptExposure, StoredSweepRecord, StoredTrimRecord, StrideCoordinateSnapshot,
 } from "./kinematicsLedger.js";
 
 export type PassVerdictStatus =
   | "SEALED_RELEASED" | "QUARANTINED_CONFLICT" | "UNCALIBRATED_REJECTED"
-  | "INCOMPLETE_GAP" | "DIGEST_MISMATCH" | "BENCH_STABILITY_HOLD" | "OPEN_UNSEALED";
+  | "INCOMPLETE_GAP" | "DIGEST_MISMATCH" | "BENCH_STABILITY_HOLD" | "OPEN_UNSEALED"
+  | "CONTINUATION_HOLD" | "CONTINUATION_SUSPECT";
 
 export interface EvaluatedSweepMetrics {
   readonly calibratedMassBySector: Float64Array;
@@ -25,6 +26,7 @@ export interface PassAuditVerdict {
   readonly missingSequences: readonly number[]; readonly conflictSequences: readonly number[];
   readonly overloadedSectors: readonly number[]; readonly excessSettleSectors: readonly number[];
   readonly anomalies: readonly PassAnomalyRecord[]; readonly corruptExposures: readonly StoredCorruptExposure[];
+  readonly continuationRegistrationIds: readonly string[];
 }
 
 export interface StrideFootprintReport {
@@ -43,11 +45,43 @@ export interface CommissioningAuditReport {
   readonly certifiedReleasedMassKg: number;
   readonly quarantinedConflictMassKg: number;
   readonly stabilityHeldMassKg: number;
+  readonly continuationHeldMassKg: number;
   readonly openUnsealedMassKg: number;
   readonly exactReplayTotal: number;
   readonly crossRevisionEquivalentTotal: number;
   readonly conflictTotal: number;
   readonly corruptSpanTotal: number;
+}
+
+/**
+ * 计算一条趟次当前受哪些换卡接续约束影响：
+ * 登记趟次自身始终受约束；旁趟仅在堆存扇区与待续帧受影响扇区相交时受约束。
+ */
+function findActiveContinuationConstraints(
+  ledger: BenchKinematicsLedger,
+  state: PassLedgerState,
+  metrics: EvaluatedSweepMetrics,
+): { readonly constraints: readonly ContinuationConstraint[]; readonly reasons: readonly string[] } {
+  const matched: ContinuationConstraint[] = [];
+  const reasons: string[] = [];
+  const touched = new Set(metrics.activeSectors);
+  for (const constraint of ledger.getContinuationConstraints()) {
+    if (constraint.status === "ACCEPTED") continue;
+    const isRegisteredPass = constraint.rigId === state.rigId && constraint.passId === state.passId;
+    const intersectsAffectedSector = constraint.affectedSectors.some((s) => touched.has(s));
+    if (!isRegisteredPass && !intersectsAffectedSector) continue;
+    matched.push(constraint);
+    if (constraint.status === "SUSPECT") {
+      reasons.push(isRegisteredPass
+        ? `换卡接续登记 ${constraint.registrationId} 已列为可疑接续，等待复核员处理`
+        : `旁趟台阶堆存资格受可疑接续 ${constraint.registrationId} 影响，待实际排料量核准`);
+    } else {
+      reasons.push(isRegisteredPass
+        ? `换卡接续登记 ${constraint.registrationId} 待续帧尚未补实，缺帧补实前不得签发正式放行凭据`
+        : `旁趟台阶堆存资格受待续帧 ${constraint.registrationId} 的扇区 [${constraint.affectedSectors.join(", ")}] 影响，待实际排料量核准`);
+    }
+  }
+  return { constraints: matched, reasons };
 }
 
 function evaluateSweepSet(sweeps: ReadonlyMap<number, StoredSweepRecord>, trims: readonly StoredTrimRecord[]): EvaluatedSweepMetrics {
@@ -102,6 +136,7 @@ export class PassAuditor {
     const preliminary: Array<{
       readonly state: PassLedgerState; readonly metrics: EvaluatedSweepMetrics;
       status: PassVerdictStatus; readonly reasons: string[]; readonly missingSeqs: number[];
+      readonly continuation: { readonly constraints: readonly ContinuationConstraint[]; readonly reasons: readonly string[] };
     }> = [];
 
     for (const state of ledger.getPassStates()) {
@@ -139,7 +174,13 @@ export class PassAuditor {
           status = "SEALED_RELEASED";
         }
       }
-      preliminary.push({ state, metrics, status, reasons, missingSeqs });
+      const continuation = findActiveContinuationConstraints(ledger, state, metrics);
+      if (continuation.constraints.length > 0) {
+        const anySuspect = continuation.constraints.some((c) => c.status === "SUSPECT");
+        status = anySuspect ? "CONTINUATION_SUSPECT" : "CONTINUATION_HOLD";
+        reasons.push(...continuation.reasons);
+      }
+      preliminary.push({ state, metrics, status, reasons, missingSeqs, continuation });
     }
 
     const strideAccumulators = new Map<string, {
@@ -147,7 +188,7 @@ export class PassAuditor {
       maxLoadLimit: number; maxSettleLimit: number; readonly releasedPasses: number[]; readonly heldPasses: number[];
     }>();
     const verdicts: PassAuditVerdict[] = [];
-    let certifiedReleasedMassKg = 0, quarantinedConflictMassKg = 0, stabilityHeldMassKg = 0, openUnsealedMassKg = 0;
+    let certifiedReleasedMassKg = 0, quarantinedConflictMassKg = 0, stabilityHeldMassKg = 0, openUnsealedMassKg = 0, continuationHeldMassKg = 0;
 
     for (const item of preliminary) {
       const { state, metrics } = item;
@@ -189,6 +230,10 @@ export class PassAuditor {
         }
       } else if (item.status === "QUARANTINED_CONFLICT") quarantinedConflictMassKg += metrics.totalCalibratedMassKg;
       else if (item.status === "OPEN_UNSEALED") openUnsealedMassKg += metrics.totalCalibratedMassKg;
+      else if (item.status === "CONTINUATION_HOLD" || item.status === "CONTINUATION_SUSPECT") {
+        continuationHeldMassKg += metrics.totalCalibratedMassKg;
+        strideAcc.heldPasses.push(state.passId);
+      }
 
       verdicts.push({
         rigId: state.rigId, passId: state.passId, strideIndex: state.strideIndex,
@@ -196,6 +241,7 @@ export class PassAuditor {
         calibratedMassKg: metrics.totalCalibratedMassKg, peakTorqueNm: metrics.peakTorqueNm,
         missingSequences: item.missingSeqs, conflictSequences: [...state.conflictSeqs].sort((a, b) => a - b),
         overloadedSectors, excessSettleSectors, anomalies: [...state.anomalies], corruptExposures: [...state.corruptExposures],
+        continuationRegistrationIds: item.continuation.constraints.map((c) => c.registrationId),
       });
     }
 
@@ -211,7 +257,7 @@ export class PassAuditor {
     const dedup = ledger.getDeduplicationCounters();
     return {
       passes: verdicts, strides, certifiedReleasedMassKg, quarantinedConflictMassKg,
-      stabilityHeldMassKg, openUnsealedMassKg, exactReplayTotal: dedup.exactReplayTotal,
+      stabilityHeldMassKg, continuationHeldMassKg, openUnsealedMassKg, exactReplayTotal: dedup.exactReplayTotal,
       crossRevisionEquivalentTotal: dedup.crossRevisionEquivalentTotal,
       conflictTotal: dedup.conflictTotal, corruptSpanTotal: ledger.getAllCorruptSpans().length,
     };

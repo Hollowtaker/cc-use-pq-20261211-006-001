@@ -100,7 +100,44 @@ export function runCli(argv: readonly string[]): number {
       return 2;
     }
     const store = CartridgeJournalStore.openOrRecover(storeDir);
-    process.stdout.write(`${JSON.stringify({ entries: store.getEntries(), certificates: store.getCertificates(), report: store.auditCurrentState() }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({
+      entries: store.getEntries(), certificates: store.getCertificates(),
+      cardChangeRegistrations: store.getCardChangeRegistrations(),
+      continuations: store.getContinuationRecords(),
+      report: store.auditCurrentState(),
+    }, null, 2)}\n`);
+    return 0;
+  }
+  if (subcommand === "register-card-change") {
+    const storeDir = readFlag(argv, "--store");
+    const sectorsRaw = readFlag(argv, "--sectors");
+    const frontSha = readFlag(argv, "--front-sha256");
+    const rearSha = readFlag(argv, "--rear-sha256");
+    const rigRaw = readFlag(argv, "--rig");
+    const passRaw = readFlag(argv, "--pass");
+    const registrationId = readFlag(argv, "--registration");
+    if (!storeDir || !sectorsRaw || !frontSha || !rearSha || !rigRaw || !passRaw || !registrationId) {
+      process.stderr.write(
+        "用法: register-card-change --store <目录> --registration <登记号> --front-sha256 <摘要> --rear-sha256 <摘要> --rig <机组> --pass <趟次> --sectors <逗号分隔扇区>\n",
+      );
+      return 2;
+    }
+    const affectedSectors = sectorsRaw.split(",").map((s) => Number(s.trim()));
+    const registration = CartridgeJournalStore.openOrRecover(storeDir).registerCardChange({
+      registrationId, frontCardSha256: frontSha, rearCardSha256: rearSha,
+      rigId: Number(rigRaw), passId: Number(passRaw), affectedSectors,
+    });
+    process.stdout.write(`${JSON.stringify(registration, null, 2)}\n`);
+    return 0;
+  }
+  if (subcommand === "card-change-status") {
+    const storeDir = readFlag(argv, "--store");
+    const registrationId = readFlag(argv, "--registration");
+    if (!storeDir || !registrationId) {
+      process.stderr.write("用法: card-change-status --store <目录> --registration <登记号>\n");
+      return 2;
+    }
+    process.stdout.write(`${JSON.stringify(CartridgeJournalStore.openOrRecover(storeDir).getCardChangeStatus(registrationId), null, 2)}\n`);
     return 0;
   }
   if (subcommand === "transcode") {
